@@ -10,10 +10,17 @@ media, and replies in the same chat with it attached:
 - TikTok videos (anonymous, no login needed)
 - Twitter/X photos and videos (including multi-photo tweets)
 - Bluesky photos and videos (anonymous, no login needed)
+- Threads photos and videos (anonymous, no login needed)
 
-For Twitter/X, Bluesky, and Instagram posts, the full post text is attached
-as the media caption (and sent as a follow-up message if it's too long for
-a caption), since link previews often show only a truncated portion.
+For Twitter/X, Bluesky, Instagram, and Threads posts, the full post text is
+attached as the media caption (and sent as a follow-up message if it's too
+long for a caption), since link previews often show only a truncated
+portion.
+
+Threads has no yt-dlp extractor, so it's handled by a small purpose-built
+scraper that reads the media data the post page server-side renders. That's
+inherently more fragile than the yt-dlp-backed platforms — if Meta changes
+their page format it may need updating.
 
 Download failures aren't posted to the chat — they're logged server-side
 only, so a bad or unreachable link doesn't clutter the conversation.

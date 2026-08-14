@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import json
 import logging
 import mimetypes
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import urllib.request
 import uuid
 
 import yaml
@@ -67,9 +69,27 @@ TEXT_MESSAGE_LIMIT = 4000
 URL_RE = re.compile(r"https?://\S+")
 SUPPORTED_DOMAINS_RE = re.compile(
     r"\b(?:instagram\.com|facebook\.com|fb\.watch|youtube\.com|youtu\.be|tiktok\.com"
-    r"|twitter\.com|x\.com|bsky\.app)\b",
+    r"|twitter\.com|x\.com|bsky\.app|threads\.com|threads\.net)\b",
     re.IGNORECASE,
 )
+
+# Threads (Meta) has no yt-dlp extractor, so it's handled by a small
+# purpose-built scraper below. A real browser User-Agent plus a cookie
+# bootstrap is needed, otherwise the page returns a login/consent shell
+# with no media.
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+_THREADS_HEADERS = {
+    "User-Agent": _BROWSER_UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Upgrade-Insecure-Requests": "1",
+}
 
 # Guards the monkeypatches below so concurrent downloads (across different
 # chats) can't race on the same patched method.
@@ -341,7 +361,128 @@ def _chunk_text(text: str, size: int = TEXT_MESSAGE_LIMIT) -> list[str]:
     return [text[i : i + size] for i in range(0, len(text), size)]
 
 
+def _threads_find_post(obj, code: str, out: list[dict]) -> None:
+    """Collect every object in the embedded JSON whose 'code' matches the
+    post shortcode (there can be a couple - pick the richest afterward)."""
+    if isinstance(obj, dict):
+        if obj.get("code") == code:
+            out.append(obj)
+        for value in obj.values():
+            _threads_find_post(value, code, out)
+    elif isinstance(obj, list):
+        for value in obj:
+            _threads_find_post(value, code, out)
+
+
+def _download_threads(url: str, dest_dir: str) -> dict:
+    """Threads has no yt-dlp extractor. The post permalink server-side
+    renders the media data (Meta's Barcelona/Instagram format) into
+    <script data-sjs> JSON blobs, but only for a request with a real
+    browser User-Agent and a bootstrapped csrftoken cookie - otherwise it
+    serves a login/consent shell. So: prime cookies from the homepage,
+    fetch the permalink, parse the embedded post JSON, and download each
+    media item's best video (or image) rendition directly from the CDN."""
+    target = re.sub(
+        r"^https?://(?:www\.)?threads\.(?:com|net)", "https://www.threads.com", url,
+        flags=re.IGNORECASE,
+    )
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+    )
+    opener.open(
+        urllib.request.Request("https://www.threads.com/", headers=_THREADS_HEADERS),
+        timeout=20,
+    ).read()  # bootstrap cookies (csrftoken / ig_did)
+
+    resp = opener.open(
+        urllib.request.Request(
+            target,
+            headers={**_THREADS_HEADERS, "Sec-Fetch-Site": "same-origin",
+                     "Referer": "https://www.threads.com/"},
+        ),
+        timeout=20,
+    )
+    final_url = resp.geturl()  # a /share/ link 302s to the real permalink
+    html = resp.read().decode("utf-8", "replace")
+
+    match = re.search(r"/post/([A-Za-z0-9_-]+)", final_url) or re.search(
+        r"/post/([A-Za-z0-9_-]+)", target
+    )
+    if not match:
+        raise ValueError(f"couldn't determine Threads post id from {final_url}")
+    code = match.group(1)
+
+    posts: list[dict] = []
+    for blob in re.findall(r'<script type="application/json"[^>]*>(.*?)</script>', html, re.S):
+        try:
+            data = json.loads(blob)
+        except ValueError:
+            continue
+        _threads_find_post(data, code, posts)
+    if not posts:
+        raise ValueError(f"no media data found for Threads post {code}")
+
+    post = max(posts, key=len)  # the richest object carries carousel_media/caption
+    caption = post.get("caption")
+    text = caption.get("text") if isinstance(caption, dict) else None
+    items = post.get("carousel_media") or [post]
+
+    entries = []
+    for index, item in enumerate(items):
+        try:
+            entry = _download_threads_item(opener, item, dest_dir, index)
+            if entry:
+                entries.append(entry)
+        except Exception as exc:  # noqa: BLE001 - one bad item shouldn't sink the rest
+            log.warning("skipping one Threads item of %s: %s", url, exc)
+    return {"entries": entries, "text": text}
+
+
+def _download_threads_item(opener, item: dict, dest_dir: str, index: int) -> dict | None:
+    videos = item.get("video_versions") or []
+    candidates = (item.get("image_versions2") or {}).get("candidates") or []
+    if videos:
+        best = max(videos, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+        media_url, is_video = best.get("url"), True
+    elif candidates:
+        best, is_video = _best_candidate(candidates), False
+        media_url = (best or {}).get("url")
+    else:
+        return None
+    if not media_url:
+        return None
+
+    resp = opener.open(
+        urllib.request.Request(media_url, headers={"User-Agent": _BROWSER_UA}), timeout=120
+    )
+    if is_video:
+        ext = ".mp4"
+    else:
+        content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+        ext = mimetypes.guess_extension(content_type) or ".jpg"
+        if ext == ".jpe":
+            ext = ".jpg"
+    name = sanitize_filename(str(item.get("pk") or f"threads{index}"), restricted=True)
+    path = os.path.join(dest_dir, f"{name}{ext}")
+    with open(path, "wb") as f:
+        f.write(resp.read())
+
+    if is_video:
+        probed = _probe_video_dimensions(path)
+        width, height = probed or (item.get("original_width"), item.get("original_height"))
+        return {"path": path, "width": width, "height": height, "duration": None}
+    return {
+        "path": path,
+        "width": best.get("width") or item.get("original_width"),
+        "height": best.get("height") or item.get("original_height"),
+        "duration": None,
+    }
+
+
 def download_media(url: str, dest_dir: str) -> dict:
+    if re.search(r"\bthreads\.(?:com|net)\b", url, re.IGNORECASE):
+        return _download_threads(url, dest_dir)
+
     outtmpl = os.path.join(dest_dir, "%(id)s.%(ext)s")
     ydl_opts = {
         "outtmpl": outtmpl,
@@ -717,7 +858,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "- YouTube videos and Shorts\n"
         "- TikTok videos\n"
         "- Twitter/X photos and videos\n"
-        "- Bluesky photos and videos\n\n"
+        "- Bluesky photos and videos\n"
+        "- Threads photos and videos\n\n"
         "By default I reply to the message with the link (which notifies the "
         "sender). Use /replies off if you'd rather I just post the media "
         "without replying. /replies shows the current setting."
