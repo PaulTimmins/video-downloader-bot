@@ -374,6 +374,38 @@ def _threads_find_post(obj, code: str, out: list[dict]) -> None:
             _threads_find_post(value, code, out)
 
 
+def _threads_has_media(item: dict) -> bool:
+    return bool(item.get("video_versions") or (item.get("image_versions2") or {}).get("candidates"))
+
+
+def _threads_collect_items(post, out: list[dict], seen: set, depth: int = 0) -> None:
+    """Gather the media items of a Threads post: its own media, plus any
+    post it quotes or reposts (retweet-style embedded content). Deliberately
+    does NOT follow reply threads - only content embedded *in* the post
+    itself. Deduped by pk."""
+    if not isinstance(post, dict) or depth > 3:
+        return
+
+    carousel = post.get("carousel_media")
+    if carousel:
+        for item in carousel:
+            pk = item.get("pk")
+            if pk not in seen:
+                seen.add(pk)
+                out.append(item)
+    elif _threads_has_media(post):
+        pk = post.get("pk")
+        if pk not in seen:
+            seen.add(pk)
+            out.append(post)
+
+    # Quoted / reposted content is embedded in the post via share_info.
+    # Replies live elsewhere (a separate thread structure) and are skipped.
+    share = _dig(post, "text_post_app_info", "share_info") or {}
+    for key in ("quoted_post", "reposted_post", "quoted_attachment_post"):
+        _threads_collect_items(share.get(key), out, seen, depth + 1)
+
+
 def _download_threads(url: str, dest_dir: str) -> dict:
     """Threads has no yt-dlp extractor. The post permalink server-side
     renders the media data (Meta's Barcelona/Instagram format) into
@@ -425,7 +457,20 @@ def _download_threads(url: str, dest_dir: str) -> dict:
     post = max(posts, key=len)  # the richest object carries carousel_media/caption
     caption = post.get("caption")
     text = caption.get("text") if isinstance(caption, dict) else None
-    items = post.get("carousel_media") or [post]
+
+    # The post's own media plus any quoted/reposted (retweet-style) content.
+    items: list[dict] = []
+    _threads_collect_items(post, items, set())
+
+    # For a bare repost the wrapper often has no text of its own; fall back
+    # to the embedded post's caption so the reposted content still gets one.
+    if not (text and text.strip()):
+        share = _dig(post, "text_post_app_info", "share_info") or {}
+        for key in ("reposted_post", "quoted_post", "quoted_attachment_post"):
+            sub_caption = _dig(share.get(key) or {}, "caption", "text")
+            if sub_caption and sub_caption.strip():
+                text = sub_caption
+                break
 
     entries = []
     for index, item in enumerate(items):
