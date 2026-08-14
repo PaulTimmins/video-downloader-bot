@@ -59,14 +59,35 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now telegram-reel-bot
 ```
 
-## Instagram login (optional but recommended)
+## Login cookies (optional, for gated content)
 
-Instagram frequently rate-limits or blocks anonymous download requests.
-If reels fail to download, export cookies from a logged-in browser session
-(e.g. with the "Get cookies.txt" browser extension) into a `cookies.txt`
-file, and set `cookies_file` in `config.yaml` to its path.
+Many platforms rate-limit or hide content from logged-out requests. Export
+cookies from a logged-in browser session (e.g. with the "Get cookies.txt"
+browser extension) into a `cookies.txt` file (Netscape format) and set
+`cookies_file` in `config.yaml` to its path.
 
-Treat `cookies.txt` like a password — it grants access to your account.
+A single `cookies.txt` can hold cookies for several domains at once — export
+from a browser where you're logged into each platform you care about. The
+same file is used everywhere: for the yt-dlp-backed platforms
+(Twitter/X, Facebook, YouTube, TikTok, Bluesky) and for the Threads
+scraper. Cookies for a domain are only ever sent to that domain.
+
+Which platforms actually benefit from login:
+
+- **Twitter/X** — now requires login to view most content; strongly
+  recommended.
+- **Facebook** — private/group videos need an account.
+- **Instagram / Threads** — frequently gated or rate-limited logged-out
+  (Threads auth comes from your Instagram login).
+- **YouTube** — only for age-restricted / private / members-only videos.
+- **TikTok** — only for region- or age-locked videos.
+- **Bluesky** — not needed; public posts work without login.
+
+Whatever account's cookies you provide is the identity all fetches happen
+as, so the platforms will see that account accessing everything — use a
+dedicated account, not a personal one.
+
+Treat `cookies.txt` like a password — it grants access to those accounts.
 Don't commit it or share it.
 
 ## Limits

@@ -361,6 +361,22 @@ def _chunk_text(text: str, size: int = TEXT_MESSAGE_LIMIT) -> list[str]:
     return [text[i : i + size] for i in range(0, len(text), size)]
 
 
+def _load_cookie_jar() -> http.cookiejar.CookieJar:
+    """A cookie jar seeded from the configured Netscape cookies.txt (the same
+    file yt-dlp uses), so the Threads scraper can authenticate as a logged-in
+    account for login-gated posts. Falls back to an empty jar if no file is
+    configured or it can't be read."""
+    if not COOKIES_FILE:
+        return http.cookiejar.CookieJar()
+    jar = http.cookiejar.MozillaCookieJar()
+    try:
+        jar.load(COOKIES_FILE, ignore_discard=True, ignore_expires=True)
+    except (OSError, http.cookiejar.LoadError) as exc:
+        log.warning("couldn't load cookies file %s: %s", COOKIES_FILE, exc)
+        return http.cookiejar.CookieJar()
+    return jar
+
+
 def _threads_find_post(obj, code: str, out: list[dict]) -> None:
     """Collect every object in the embedded JSON whose 'code' matches the
     post shortcode (there can be a couple - pick the richest afterward)."""
@@ -418,8 +434,11 @@ def _download_threads(url: str, dest_dir: str) -> dict:
         r"^https?://(?:www\.)?threads\.(?:com|net)", "https://www.threads.com", url,
         flags=re.IGNORECASE,
     )
+    # Start from the configured cookies (if any) so login-gated Threads
+    # posts work with an authenticated account, then let the bootstrap
+    # request top up any missing csrftoken/ig_did.
     opener = urllib.request.build_opener(
-        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+        urllib.request.HTTPCookieProcessor(_load_cookie_jar())
     )
     opener.open(
         urllib.request.Request("https://www.threads.com/", headers=_THREADS_HEADERS),
