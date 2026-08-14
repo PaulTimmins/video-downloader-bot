@@ -721,8 +721,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             post_text = result.get("text")
 
             if not downloaded:
-                log.info("nothing downloadable found at %s", url)
-                await status.delete()
+                # No media. If it's a text post on a platform we read text
+                # from (X/Bluesky/Instagram/Threads), post the text itself -
+                # a text post's content is its text. Otherwise stay quiet.
+                if post_text and post_text.strip():
+                    await status.delete()
+                    for chunk in _chunk_text(f"{post_text.strip()}\n\n{url}"):
+                        await message.reply_text(chunk, do_quote=quote)
+                else:
+                    log.info("nothing downloadable found at %s", url)
+                    await status.delete()
                 continue
 
             # The post's text (Twitter/Bluesky/Instagram) goes in the caption
