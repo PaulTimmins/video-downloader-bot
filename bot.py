@@ -19,7 +19,13 @@ import yt_dlp
 import yt_dlp.extractor.bluesky as _bsky_extractor
 import yt_dlp.extractor.instagram as _ig_extractor
 import yt_dlp.extractor.twitter as _tw_extractor
-from telegram import InputMediaPhoto, InputMediaVideo, Message, Update
+from telegram import (
+    InputMediaPhoto,
+    InputMediaVideo,
+    LinkPreviewOptions,
+    Message,
+    Update,
+)
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
@@ -289,20 +295,31 @@ def _twitter_photo_candidates(status: dict) -> list[dict]:
     return out
 
 
-def _bluesky_photo_candidates(post: dict) -> list[dict]:
-    """Real per-image entries from a Bluesky post (and recordWithMedia
-    quote posts). yt-dlp's Bluesky extractor only ever builds entries for
-    app.bsky.embed.video/external - there's no image-embed handling at
-    all, so these never reach us any other way."""
-    out = []
-    for embed in (post.get("embed"), (post.get("embed") or {}).get("media")):
-        if not embed or embed.get("$type") != "app.bsky.embed.images#view":
+def _bluesky_image_view(embed: dict | None, out: list[dict]) -> None:
+    if not isinstance(embed, dict) or embed.get("$type") != "app.bsky.embed.images#view":
+        return
+    for img in embed.get("images") or []:
+        if not img.get("fullsize"):
             continue
-        for img in embed.get("images") or []:
-            if not img.get("fullsize"):
-                continue
-            ar = img.get("aspectRatio") or {}
-            out.append({"url": img["fullsize"], "width": ar.get("width"), "height": ar.get("height")})
+        ar = img.get("aspectRatio") or {}
+        out.append({"url": img["fullsize"], "width": ar.get("width"), "height": ar.get("height")})
+
+
+def _bluesky_photo_candidates(post: dict) -> list[dict]:
+    """Real per-image entries from a Bluesky post, its recordWithMedia
+    attachment, and any quoted post's images (embedded content the viewer
+    would see). yt-dlp's Bluesky extractor has no image-embed handling at
+    all, so these never reach us any other way."""
+    out: list[dict] = []
+    embed = post.get("embed") or {}
+    _bluesky_image_view(embed, out)
+    _bluesky_image_view(embed.get("media"), out)  # recordWithMedia attachment
+
+    quoted = embed.get("record") or {}
+    if "recordWithMedia" in (quoted.get("$type") or ""):
+        quoted = quoted.get("record") or {}
+    for hydrated in quoted.get("embeds") or []:  # a quoted post's own images
+        _bluesky_image_view(hydrated, out)
     return out
 
 
@@ -328,8 +345,52 @@ def _twitter_post_text(status: dict | None) -> str | None:
     )
 
 
+def _bluesky_external_links(embed: dict | None) -> list[str]:
+    """Format any external-link card in a Bluesky embed view as
+    '<title>\\n<uri>' (or just the uri)."""
+    if not isinstance(embed, dict) or "external" not in (embed.get("$type") or ""):
+        return []
+    ext = embed.get("external") or {}
+    uri = ext.get("uri")
+    if not uri:
+        return []
+    title = (ext.get("title") or "").strip()
+    return [f"{title}\n{uri}" if title else uri]
+
+
 def _bluesky_post_text(post: dict | None) -> str | None:
-    return _dig(post, "record", "text")
+    """The post's own text, plus embedded content a logged-out viewer would
+    see but that would otherwise be lost: any external-link card, and any
+    quoted post (its author, text, and its own external links). Reply
+    threads are deliberately not included."""
+    if not post:
+        return None
+    parts: list[str] = []
+    main = _dig(post, "record", "text")
+    if main:
+        parts.append(main)
+
+    embed = post.get("embed") or {}
+    for link in _bluesky_external_links(embed):
+        parts.append(f"🔗 {link}")
+
+    # A quote post embeds another record. recordWithMedia nests it one deeper.
+    quoted = embed.get("record") or {}
+    if "recordWithMedia" in (quoted.get("$type") or ""):
+        quoted = quoted.get("record") or {}
+    if "viewRecord" in (quoted.get("$type") or ""):
+        handle = _dig(quoted, "author", "handle")
+        quote_lines = []
+        quoted_text = _dig(quoted, "value", "text")
+        if quoted_text:
+            quote_lines.append(quoted_text)
+        for hydrated in quoted.get("embeds") or []:
+            for link in _bluesky_external_links(hydrated):
+                quote_lines.append(f"🔗 {link}")
+        header = f"↪ Quoting @{handle}:" if handle else "↪ Quoted post:"
+        parts.append(header + ("\n" + "\n\n".join(quote_lines) if quote_lines else ""))
+
+    return "\n\n".join(parts) if parts else None
 
 
 def _instagram_post_text(product_info: dict | None) -> str | None:
@@ -790,8 +851,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 # a text post's content is its text. Otherwise stay quiet.
                 if post_text and post_text.strip():
                     await status.delete()
+                    # The bot supplies the post's real text (incl. any quoted
+                    # content) itself, so suppress Telegram's own link preview
+                    # - for these it just repeats the text or shows a vague
+                    # "[contains quote post...]" placeholder.
+                    no_preview = LinkPreviewOptions(is_disabled=True)
                     for chunk in _chunk_text(f"{post_text.strip()}\n\n{url}"):
-                        await message.reply_text(chunk, do_quote=quote)
+                        await message.reply_text(
+                            chunk, do_quote=quote, link_preview_options=no_preview
+                        )
                 else:
                     log.info("nothing downloadable found at %s", url)
                     await status.delete()
