@@ -55,6 +55,23 @@ SETTINGS_FILE = _config.get("settings_file") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "chat_settings.json"
 )
 
+# Persists which messages have already been handled, so the same message is
+# never downloaded/posted twice. Telegram re-delivers a message as an
+# "edited_message" update whenever it changes - including the edit Telegram
+# itself makes to attach a link preview - and python-telegram-bot's filters
+# match on effective_message, so without this the bot re-runs on the same
+# message. Survives restarts so a redeploy doesn't re-post a backlog.
+PROCESSED_FILE = _config.get("processed_file") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "processed_messages.json"
+)
+PROCESSED_MAX = 5000  # keep the file bounded; oldest entries are dropped
+
+# Some platforms (notably X/Twitter and Facebook) intermittently fail a
+# first attempt - expired guest/session tokens, rate limits, transient
+# network errors - and succeed on a retry moments later.
+MAX_DOWNLOAD_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = 4
+
 # Telegram's Bot API caps file uploads from bots at 50MB, and photos sent
 # via sendPhoto at 10MB (oversized images still go through as documents).
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -139,6 +156,75 @@ def chat_replies_enabled(chat_id: int) -> bool:
 def set_chat_replies(chat_id: int, enabled: bool) -> None:
     _SETTINGS.setdefault(str(chat_id), {})["reply"] = enabled
     _save_settings()
+
+
+def _load_processed() -> dict:
+    """Ordered set of already-handled message keys (dicts keep insertion
+    order, so the oldest entries are the ones trimmed)."""
+    try:
+        with open(PROCESSED_FILE, "r") as f:
+            keys = json.load(f) or []
+    except (FileNotFoundError, ValueError):
+        return {}
+    return {str(k): True for k in keys}
+
+
+# Mutated only from the asyncio event loop, so no lock is needed.
+_PROCESSED = _load_processed()
+
+
+def _save_processed() -> None:
+    tmp = f"{PROCESSED_FILE}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(list(_PROCESSED), f)
+    os.replace(tmp, PROCESSED_FILE)  # atomic, so a crash mid-write can't corrupt it
+
+
+def _message_key(chat_id: int, message_id: int) -> str:
+    return f"{chat_id}:{message_id}"
+
+
+def message_already_handled(chat_id: int, message_id: int) -> bool:
+    return _message_key(chat_id, message_id) in _PROCESSED
+
+
+def mark_message_handled(chat_id: int, message_id: int) -> None:
+    """Record a message as handled. Keyed by the message itself, not by URL -
+    reposting the same link in a *new* message is a deliberate retry and
+    should still work."""
+    _PROCESSED[_message_key(chat_id, message_id)] = True
+    while len(_PROCESSED) > PROCESSED_MAX:
+        _PROCESSED.pop(next(iter(_PROCESSED)))
+    try:
+        _save_processed()
+    except OSError as exc:  # noqa: BLE001 - in-memory tracking still works
+        log.warning("couldn't persist processed-message list: %s", exc)
+
+
+# Errors that mean "this will never work" - no point retrying these.
+_PERMANENT_ERROR_RE = re.compile(
+    r"(unsupported url|no video (could be found|in this post)|there is no video"
+    r"|suspended|login required|private|does not exist|not available|removed"
+    r"|deleted|age.?restricted|requested format)",
+    re.IGNORECASE,
+)
+# Errors that are typically a bad moment rather than a bad link: expired
+# guest/session tokens, rate limits, upstream hiccups, network blips.
+_TRANSIENT_ERROR_RE = re.compile(
+    r"(rate.?limit|429|50[0234]\b|timed? ?out|timeout|temporarily|try again"
+    r"|connection (reset|refused|aborted|error)|name or service not known"
+    r"|unable to (download|extract)|failed to (download|extract)"
+    r"|incomplete read|remote end closed|cannot parse data|empty media response"
+    r"|the page needs to be reloaded|no longer valid)",
+    re.IGNORECASE,
+)
+
+
+def is_transient_error(exc: Exception) -> bool:
+    message = str(exc)
+    if _PERMANENT_ERROR_RE.search(message):
+        return False
+    return bool(_TRANSIENT_ERROR_RE.search(message))
 
 
 def find_supported_urls(text: str) -> list[str]:
@@ -821,6 +907,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not urls:
         return
 
+    # Handle each message at most once. Telegram re-delivers a message as an
+    # edited_message update whenever it changes - including the edit it makes
+    # itself to attach a link preview, and any reaction/edit activity - which
+    # would otherwise make the bot download and post the same link again.
+    # Keyed by the message, not the URL, so reposting a link in a NEW message
+    # is still a valid way to retry.
+    if message_already_handled(message.chat_id, message.message_id):
+        log.info(
+            "skipping already-handled message %s in chat %s",
+            message.message_id, message.chat_id,
+        )
+        return
+    mark_message_handled(message.chat_id, message.message_id)
+
     # When replies are disabled for this chat, everything is sent as a plain
     # message (do_quote=False) instead of a reply to the poster's message, so
     # the poster isn't notified. Default (True) keeps the original behavior.
@@ -833,12 +933,28 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         status = await message.reply_text(f"Downloading…\n{url}", do_quote=quote)
 
         with tempfile.TemporaryDirectory(prefix="reel-", dir=TEMP_DIR) as tmp_dir:
-            try:
-                result = await asyncio.to_thread(download_media, url, tmp_dir)
-            except Exception as exc:  # noqa: BLE001
-                # Failures are logged server-side but not posted to the chat,
-                # to avoid cluttering it with error messages.
-                log.warning("download failed for %s: %s", url, exc)
+            result = None
+            for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS + 1):
+                try:
+                    result = await asyncio.to_thread(download_media, url, tmp_dir)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    # X/Twitter and Facebook in particular often fail a first
+                    # attempt (expired guest/session token, rate limit,
+                    # network blip) and succeed moments later, so retry those
+                    # rather than making someone repost the link.
+                    if attempt < MAX_DOWNLOAD_ATTEMPTS and is_transient_error(exc):
+                        log.info(
+                            "attempt %s/%s failed for %s (%s); retrying in %ss",
+                            attempt, MAX_DOWNLOAD_ATTEMPTS, url, exc, RETRY_BACKOFF_SECONDS,
+                        )
+                        await asyncio.sleep(RETRY_BACKOFF_SECONDS)
+                        continue
+                    # Failures are logged server-side but not posted to the
+                    # chat, to avoid cluttering it with error messages.
+                    log.warning("download failed for %s: %s", url, exc)
+                    break
+            if result is None:
                 await status.delete()
                 continue
 

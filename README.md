@@ -25,6 +25,20 @@ their page format it may need updating.
 Download failures aren't posted to the chat — they're logged server-side
 only, so a bad or unreachable link doesn't clutter the conversation.
 
+Each message is handled at most once. Telegram re-delivers a message as an
+`edited_message` update whenever it changes — including the edit Telegram
+itself makes to attach a link preview, and reaction/edit activity — so
+without this the bot would re-download and re-post the same link. Handled
+message ids are tracked in `processed_messages.json` (bounded, and kept
+across restarts). Deduplication is keyed on the *message*, not the URL, so
+reposting the same link in a **new** message is still a valid way to retry.
+
+Transient failures are retried automatically (3 attempts, short backoff).
+X/Twitter and Facebook in particular often fail a first attempt — expired
+guest/session token, rate limiting, network blip — and succeed moments
+later. Errors that can't be fixed by retrying (unsupported URL, no media,
+suspended/private account) fail immediately without wasting attempts.
+
 Video dimensions are read from the downloaded file with `ffprobe` (part of
 ffmpeg) so vertical/phone videos keep their correct aspect ratio in
 Telegram rather than showing up near-square. If `ffprobe` isn't installed

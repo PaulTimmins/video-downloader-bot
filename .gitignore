@@ -4,3 +4,4 @@ __pycache__/
 config.yaml
 cookies.txt
 chat_settings.json
+processed_messages.json
