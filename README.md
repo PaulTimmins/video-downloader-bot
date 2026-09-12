@@ -108,9 +108,13 @@ Don't commit it or share it.
 
 - Telegram's Bot API caps file uploads from bots at 50MB (10MB for
   `sendPhoto`, though oversized images still go through as documents).
-  Larger videos will download successfully but the bot will report that it
-  can't attach them. To lift this, you'd need to run your own [local Bot
-  API server](https://github.com/tdlib/telegram-bot-api) (up to 2000MB) and
+  A video over that cap is automatically cut into sequential parts that
+  each fit, posted together as one album. The parts are stream-copied
+  rather than re-encoded, so they keep the original quality and cost
+  almost no CPU (a 98MB/24-min video splits in about a second), and the
+  caption notes how many parts there are. To avoid splitting entirely
+  you'd need to run your own [local Bot API
+  server](https://github.com/tdlib/telegram-bot-api) (up to 2000MB) and
   point `python-telegram-bot` at it — not set up here.
 - Works in group chats too — the bot only replies to messages containing a
   supported link, and ignores everything else.

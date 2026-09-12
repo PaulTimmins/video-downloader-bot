@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import glob
 import http.cookiejar
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -278,6 +280,67 @@ def _probe_video_dimensions(path: str) -> tuple[int, int] | None:
     if abs(rotation) % 180 == 90:
         width, height = height, width
     return width, height
+
+
+def _video_duration(path: str) -> float | None:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nk=1:nw=1", path],
+            capture_output=True, text=True, timeout=30,
+        )
+        return float(proc.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def split_video_to_fit(path: str, max_bytes: int, max_parts: int = 20) -> list[str] | None:
+    """Cut an oversized video into sequential parts that each fit under
+    max_bytes, copying the streams rather than re-encoding - so the parts
+    keep the original quality and it costs almost no CPU. Returns the parts
+    in order, or None if it can't be done (no ffmpeg, or it would take more
+    than max_parts pieces). Parts are cut on keyframes, so their sizes come
+    out uneven; we aim under the cap and re-cut finer if any part overshoots."""
+    ffmpeg = shutil.which("ffmpeg")
+    duration = _video_duration(path)
+    if not ffmpeg or not duration:
+        return None
+
+    size = os.path.getsize(path)
+    target = int(max_bytes * 0.88)  # headroom for uneven keyframe boundaries
+    parts_needed = max(2, math.ceil(size / target))
+    base, ext = os.path.splitext(path)
+    out_dir = f"{base}_parts"
+
+    for _ in range(3):
+        if parts_needed > max_parts:
+            return None
+        shutil.rmtree(out_dir, ignore_errors=True)
+        os.makedirs(out_dir, exist_ok=True)
+        try:
+            proc = subprocess.run(
+                [ffmpeg, "-v", "error", "-i", path, "-c", "copy", "-map", "0",
+                 "-f", "segment", "-segment_time", f"{duration / parts_needed:.3f}",
+                 "-reset_timestamps", "1", os.path.join(out_dir, f"part_%03d{ext}")],
+                capture_output=True, text=True, timeout=1800,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("couldn't split %s: %s", path, exc)
+            return None
+
+        parts = sorted(glob.glob(os.path.join(out_dir, f"part_*{ext}")))
+        if proc.returncode != 0 or not parts:
+            log.warning("splitting %s failed: %s", path, (proc.stderr or "")[:200])
+            return None
+        if all(os.path.getsize(p) <= max_bytes for p in parts):
+            return parts
+        parts_needed += max(1, parts_needed // 2)  # overshot - cut finer
+
+    shutil.rmtree(out_dir, ignore_errors=True)
+    return None
 
 
 def _entry_from_file(path: str, info: dict, fmt: dict | None = None) -> dict:
@@ -981,10 +1044,41 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     await status.delete()
                 continue
 
+            # A video over Telegram's upload limit can't be sent as one file,
+            # so cut it into sequential parts instead of dropping it. Stream
+            # copy, so the parts keep the original quality.
+            split_note = ""
+            expanded = []
+            for entry in downloaded:
+                path = entry["path"]
+                if (
+                    os.path.splitext(path)[1].lower() in VIDEO_EXTS
+                    and os.path.getsize(path) > MAX_UPLOAD_BYTES
+                ):
+                    parts = await asyncio.to_thread(
+                        split_video_to_fit, path, MAX_UPLOAD_BYTES
+                    )
+                    if parts:
+                        log.info(
+                            "split oversized video %s (%.1fMB) into %s parts",
+                            os.path.basename(path),
+                            os.path.getsize(path) / 1024 / 1024,
+                            len(parts),
+                        )
+                        split_note = (
+                            f"\n\n(too large for Telegram - split into {len(parts)} parts)"
+                        )
+                        expanded.extend({**entry, "path": p} for p in parts)
+                        continue
+                expanded.append(entry)
+            downloaded = expanded
+
             # The post's text (Twitter/Bluesky/Instagram) goes in the caption
             # of the first media item; if too long for a caption it's sent as
             # separate follow-up message(s) so it isn't truncated.
-            main_caption, overflow_text = build_caption(post_text, url)
+            # The note rides along with the URL so build_caption's length
+            # check accounts for it and the caption can't overshoot the limit.
+            main_caption, overflow_text = build_caption(post_text, url + split_note)
             caption_pending = True
 
             # Classify each downloaded file: photos/videos within Telegram's
