@@ -233,6 +233,41 @@ def find_supported_urls(text: str) -> list[str]:
     return [u for u in URL_RE.findall(text) if SUPPORTED_DOMAINS_RE.search(u)]
 
 
+# Instagram "share" links redirect to the real post. yt-dlp's extractor
+# doesn't match the /share/ form, so such a link falls to the generic
+# extractor, which hands back a bare redirect wrapper instead of the post -
+# and a carousel then collapses into a single (bogus) item rather than its
+# individual photos. Resolving the redirect first means InstagramIE runs on
+# the canonical /p/ URL and carousels work normally.
+#
+# Facebook share links are deliberately NOT resolved: they already work via
+# yt-dlp's own redirect handling, and their canonical form (story.php?...)
+# makes FacebookIE fail with "Cannot parse data".
+_SHARE_URL_RE = re.compile(r"\binstagram\.com/share/", re.IGNORECASE)
+
+
+def resolve_share_url(url: str) -> str:
+    # The full browser header set matters here: with only a bare User-Agent,
+    # Instagram serves a 200 that never redirects and Facebook answers 400.
+    if not _SHARE_URL_RE.search(url):
+        return url
+    for method in ("HEAD", "GET"):
+        try:
+            resp = urllib.request.urlopen(
+                urllib.request.Request(url, headers=_THREADS_HEADERS, method=method),
+                timeout=15,
+            )
+        except Exception as exc:  # noqa: BLE001 - fall back to the original URL
+            log.info("couldn't resolve share link %s via %s: %s", url, method, exc)
+            continue
+        with resp:
+            final = resp.geturl()
+        if final and final != url:
+            log.info("resolved share link %s -> %s", url, final)
+            return final
+    return url
+
+
 def _probe_video_dimensions(path: str) -> tuple[int, int] | None:
     """Read the real *display* width/height straight from the downloaded
     file with ffprobe. yt-dlp's format metadata is often missing or wrong
@@ -361,6 +396,17 @@ def _paths_from_processed(ydl: "yt_dlp.YoutubeDL", info: dict) -> list[dict]:
     unless width/height are passed explicitly with the upload, since it
     can't always probe them itself - so carry each file's real dimensions
     through alongside its path instead of just returning bare paths."""
+    # A result can resolve to a playlist (e.g. a carousel reached through a
+    # redirect wrapper). Recurse into its entries - otherwise prepare_filename
+    # below would invent a single bogus path for the playlist itself.
+    entries = info.get("entries")
+    if entries is not None:
+        out: list[dict] = []
+        for entry in entries:
+            if entry:
+                out.extend(_paths_from_processed(ydl, entry))
+        return out
+
     downloads = info.get("requested_downloads")
     if downloads:
         return [
@@ -755,7 +801,9 @@ def _download_threads_item(opener, item: dict, dest_dir: str, index: int) -> dic
 
 def download_media(url: str, dest_dir: str) -> dict:
     if re.search(r"\bthreads\.(?:com|net)\b", url, re.IGNORECASE):
-        return _download_threads(url, dest_dir)
+        return _download_threads(url, dest_dir)  # resolves its own share links
+
+    url = resolve_share_url(url)
 
     outtmpl = os.path.join(dest_dir, "%(id)s.%(ext)s")
     ydl_opts = {

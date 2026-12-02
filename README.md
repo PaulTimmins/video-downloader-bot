@@ -121,6 +121,13 @@ Don't commit it or share it.
 - YouTube regularly changes how it blocks anonymous/automated downloads,
   which breaks extraction until yt-dlp ships a fix. Run
   `pip install -U yt-dlp` periodically (e.g. a weekly cron) to stay current.
+- Instagram `/share/` links are resolved to their canonical `/p/` URL
+  before extraction. yt-dlp's Instagram extractor doesn't match the
+  `/share/` form, so without this the link falls through to the generic
+  extractor and a carousel collapses into a single item instead of its
+  individual photos. Facebook `/share/` links are deliberately left alone —
+  they already work via yt-dlp's own redirect handling, and their canonical
+  `story.php` form makes the Facebook extractor fail to parse.
 - TikTok "photo mode" posts (multi-image slideshows with music, as opposed
   to a normal video) aren't fully supported yet — yt-dlp doesn't expose the
   actual slide images for these, only the background audio or a single
