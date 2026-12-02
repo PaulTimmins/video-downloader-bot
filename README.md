@@ -47,6 +47,8 @@ for best results.
 
 ## Setup
 
+Requires **Python 3.11 or newer** (yt-dlp dropped support for older ones).
+
 1. Create a bot with [@BotFather](https://t.me/BotFather) on Telegram
    (`/newbot`), copy the token it gives you.
 2. `python3 -m venv venv && source venv/bin/activate`
@@ -104,6 +106,36 @@ dedicated account, not a personal one.
 Treat `cookies.txt` like a password — it grants access to those accounts.
 Don't commit it or share it.
 
+## Keeping yt-dlp current
+
+Platforms change how they serve media constantly, so an out-of-date yt-dlp
+is the single most common cause of "it suddenly stopped working". Run
+`pip install -U yt-dlp` regularly (a weekly cron is ideal).
+
+**Watch out for the silent-failure mode:** yt-dlp now requires Python 3.11+.
+On an older Python, `pip install -U yt-dlp` does **not** error — pip simply
+filters out every release that doesn't support your interpreter and reports
+that you're already up to date, leaving you pinned to the last compatible
+version while platforms drift away from it. Symptoms are platform-specific
+extraction errors (e.g. Facebook `Cannot parse data`) that no amount of
+re-running the upgrade fixes.
+
+To check what you're actually on, and what pip can see:
+
+```
+python -c "import yt_dlp, sys; print(yt_dlp.version.__version__, sys.version)"
+pip index versions yt-dlp
+```
+
+If the newest version pip lists is well behind
+[the current release](https://github.com/yt-dlp/yt-dlp/releases), your
+Python is too old — rebuild the venv on 3.11+ and reinstall:
+
+```
+python3.12 -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+```
+
 ## Limits
 
 - Telegram's Bot API caps file uploads from bots at 50MB (10MB for
@@ -121,6 +153,7 @@ Don't commit it or share it.
 - YouTube regularly changes how it blocks anonymous/automated downloads,
   which breaks extraction until yt-dlp ships a fix. Run
   `pip install -U yt-dlp` periodically (e.g. a weekly cron) to stay current.
+  See "Keeping yt-dlp current" below — the upgrade can fail *silently*.
 - Instagram `/share/` links are resolved to their canonical `/p/` URL
   before extraction. yt-dlp's Instagram extractor doesn't match the
   `/share/` form, so without this the link falls through to the generic

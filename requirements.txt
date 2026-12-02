@@ -1,3 +1,6 @@
+# Requires Python 3.11+ (yt-dlp dropped older versions). On an older
+# Python, pip silently refuses to upgrade yt-dlp past the last release that
+# supported it - see the "Keeping yt-dlp current" section in the README.
 python-telegram-bot>=21.0
-yt-dlp>=2024.8.1
+yt-dlp>=2026.11.23
 PyYAML>=6.0
